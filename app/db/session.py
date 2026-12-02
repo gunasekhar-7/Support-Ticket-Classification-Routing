@@ -84,20 +84,27 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
             await session.close()
 
 
+async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
+    """FastAPI-compatible dependency that yields a database session."""
+    async with get_session() as session:
+        yield session
+
+
 async def init_db() -> None:
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
     # Seed default system accounts if missing so foreign keys are always satisfied
-    from app.auth.jwt import hash_password
+    import bcrypt
+
     from app.db.models import User, UserRole
 
     factory = get_session_factory()
     async with factory() as session:
         for uid, uname, role in [
             ("admin", "admin", UserRole.ADMIN),
-            ("service", "service-account", UserRole.SERVICE),
+            ("service", "service", UserRole.SERVICE),
         ]:
             existing = await session.get(User, uid)
             if not existing:
@@ -106,7 +113,7 @@ async def init_db() -> None:
                         id=uid,
                         username=uname,
                         email=f"{uid}@example.com",
-                        hashed_password=hash_password("any"),
+                        hashed_password=bcrypt.hashpw(b"any", bcrypt.gensalt()).decode(),
                         role=role,
                         is_active=True,
                     )

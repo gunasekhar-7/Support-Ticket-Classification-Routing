@@ -52,6 +52,20 @@ class BatchTicketRequest(BaseModel):
     tickets: list[TicketRequest] = Field(min_length=1, max_length=100)
 
 
+class TicketRequestV2(TicketRequest):
+    """Extended ticket request with additional fields for v2."""
+
+    language: str | None = Field(default=None, max_length=10, description="ISO 639-1 language code")
+    source: str | None = Field(default=None, max_length=50, description="Ticket source channel")
+    urgency: str | None = Field(
+        default=None, pattern="^(low|medium|high|critical)$", description="User-specified urgency"
+    )
+
+
+class BatchTicketRequestV2(BaseModel):
+    tickets: list[TicketRequestV2] = Field(min_length=1, max_length=100)
+
+
 class TicketResponse(BaseModel):
     ticket_id: str
     classification: TicketClassification

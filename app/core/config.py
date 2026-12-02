@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     redis_max_connections: int = 10
 
     # Database
-    database_url: str = "sqlite+aiosqlite:///./test.db"
+    database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/ticket_classifier"
 
     rate_limit_enabled: bool = True
     rate_limit_requests: int = 100
@@ -65,6 +65,15 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_access_token_expire_minutes: int = 30
     jwt_refresh_token_expire_days: int = 7
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def validate_jwt_secret(cls, v: str) -> str:
+        if v == "dev-secret-change-in-production":
+            import os
+            if os.getenv("ENVIRONMENT") == "production":
+                raise ValueError("JWT_SECRET_KEY must be set in production")
+        return v
 
     pii_redaction_enabled: bool = True
     pii_patterns: list[str] = Field(

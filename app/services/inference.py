@@ -245,7 +245,25 @@ class InferenceService:
             shutil.copytree(archive_path, dest_path, dirs_exist_ok=True)
 
     async def _verify_checksum(self, path: Path, expected_checksum: str) -> bool:
-        """Verify SHA256 checksum of model directory."""
+        """Verify SHA256 checksum of model directory with caching."""
+        cache_file = path / ".checksum_cache"
+        current_mtime = max((f.stat().st_mtime for f in path.rglob("*") if f.is_file()), default=0)
+
+        # Check cached checksum
+        if cache_file.exists():
+            try:
+                cached = cache_file.read_text().strip().split("|")
+                if (
+                    len(cached) == 2
+                    and float(cached[0]) == current_mtime
+                    and cached[1] == expected_checksum
+                ):
+                    logger.info("checksum_verified_cached", checksum=expected_checksum)
+                    return True
+            except Exception:
+                pass  # Fall through to full verification
+
+        # Full verification
         sha256 = hashlib.sha256()
         for file_path in sorted(path.rglob("*")):
             if file_path.is_file():
@@ -255,6 +273,11 @@ class InferenceService:
         if actual != expected_checksum:
             logger.error("checksum_mismatch", expected=expected_checksum, actual=actual)
             return False
+
+        # Cache the result
+        with suppress(Exception):
+            cache_file.write_text(f"{current_mtime}|{expected_checksum}")
+
         logger.info("checksum_verified", checksum=actual)
         return True
 

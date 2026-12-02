@@ -7,6 +7,7 @@ from typing import Any
 import redis.asyncio as redis
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
@@ -14,6 +15,7 @@ from app.auth import auth_router
 from app.core.config import get_settings
 from app.core.logging import get_logger, setup_logging
 from app.core.rate_limiter import configure_limiter
+from app.core.tracing import init_tracing, shutdown_tracing
 from app.db import close_db, init_db
 from app.middleware.errors import register_exception_handlers
 from app.middleware.request_id import RequestIDMiddleware
@@ -35,6 +37,9 @@ async def lifespan(app: FastAPI) -> Any:
     global _limiter
     settings = get_settings()
     setup_logging()
+
+    # Initialize tracing
+    init_tracing()
 
     logger.info(
         "application_startup",
@@ -113,11 +118,18 @@ async def lifespan(app: FastAPI) -> Any:
         await inference_service.shutdown()
         logger.info("inference_service_shutdown")
 
+    if routing_service:
+        await routing_service.shutdown()
+        logger.info("routing_service_shutdown")
+
     if redis_client:
         await redis_client.aclose()
         logger.info("redis_disconnected")
 
     await close_db()
+
+    # Shutdown tracing
+    shutdown_tracing()
 
 
 def create_app() -> FastAPI:
@@ -153,6 +165,7 @@ def create_app() -> FastAPI:
 
     app.add_middleware(RequestIDMiddleware)
 
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
     app.add_middleware(BodySizeLimitMiddleware, max_size=settings.max_batch_size * 1024 * 1024)
     app.add_middleware(SanitizationMiddleware)
 

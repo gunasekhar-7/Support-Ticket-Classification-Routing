@@ -13,6 +13,7 @@ from app.db.models import (
 from app.db.session import (
     Base,
     close_db,
+    get_db_session,
     get_engine,
     get_session,
     get_session_factory,
@@ -29,6 +30,7 @@ __all__ = [
     "RoutingRule",
     "AuditAction",
     "AuditLog",
+    "get_db_session",
     "get_engine",
     "get_session",
     "get_session_factory",

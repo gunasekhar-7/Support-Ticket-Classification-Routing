@@ -1,0 +1,134 @@
+groups:
+  - name: ticket-classifier-alerts
+    interval: 30s
+    rules:
+      # High-level service alerts
+      - alert: ServiceDown
+        expr: up{job="ticket-classifier"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Ticket classifier service is down"
+          description: "The ticket classifier API has been down for more than 1 minute."
+
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(ticket_classification_v2_requests_total{status="error"}[5m])) by (endpoint)
+          /
+          sum(rate(ticket_classification_v2_requests_total[5m])) by (endpoint)
+          > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High error rate on {{ $labels.endpoint }}"
+          description: "Error rate on {{ $labels.endpoint }} is above 5% for 2 minutes."
+
+      - alert: HighLatency
+        expr: |
+          histogram_quantile(0.95, sum(rate(ticket_classification_v2_latency_seconds_bucket[5m])) by (le, endpoint)) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High latency on {{ $labels.endpoint }}"
+          description: "P95 latency on {{ $labels.endpoint }} is above 2 seconds for 5 minutes."
+
+      # Inference-specific alerts
+      - alert: InferenceCircuitBreakerOpen
+        expr: |
+          # This would need a custom metric from the circuit breaker
+          # For now, we alert on high error rate which indicates circuit breaker may be open
+          sum(rate(ticket_classification_v2_requests_total{status="error"}[5m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Inference circuit breaker may be open"
+          description: "High error rate detected, circuit breaker may have opened."
+
+      - alert: InferenceDegradedMode
+        expr: |
+          # Would need a custom metric exposing degraded mode status
+          # Placeholder for future implementation
+          0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Inference service in degraded mode"
+          description: "Model failed to load, using dummy classifier fallback."
+
+      # Database alerts
+      - alert: DatabaseDown
+        expr: up{job="postgres"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL database is down"
+          description: "The PostgreSQL database has been down for more than 1 minute."
+
+      - alert: DatabaseConnectionsHigh
+        expr: |
+          pg_stat_database_numbackends / pg_settings_max_connections > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Database connections near limit"
+          description: "PostgreSQL connection usage is above 80%."
+
+      # Redis alerts
+      - alert: RedisDown
+        expr: up{job="redis"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis is down"
+          description: "Redis has been down for more than 1 minute."
+
+      - alert: RedisMemoryHigh
+        expr: |
+          redis_memory_used_bytes / redis_memory_max_bytes > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis memory usage high"
+          description: "Redis memory usage is above 85%."
+
+      # Rate limiting alerts
+      - alert: RateLimitExceeded
+        expr: |
+          increase(ticket_classification_v2_requests_total{status="rate_limited"}[5m]) > 10
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Rate limit exceeded frequently"
+          description: "More than 10 requests rate limited in the last 5 minutes."
+
+      # Classification confidence alerts
+      - alert: LowClassificationConfidence
+        expr: |
+          histogram_quantile(0.5, sum(rate(ticket_classification_v2_confidence_bucket[5m])) by (le, category)) < 0.6
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Low classification confidence for {{ $labels.category }}"
+          description: "Median confidence for {{ $labels.category }} is below 60% for 10 minutes."
+
+      # Batch processing alerts
+      - alert: BatchProcessingSlow
+        expr: |
+          histogram_quantile(0.95, sum(rate(ticket_classification_v2_latency_seconds_bucket{endpoint="classify_batch"}[5m])) by (le)) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Batch processing latency high"
+          description: "P95 batch classification latency is above 10 seconds."

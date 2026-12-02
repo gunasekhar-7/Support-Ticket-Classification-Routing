@@ -4,6 +4,7 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 
+from app.db import get_session
 from app.main import app
 
 
@@ -28,8 +29,9 @@ async def auth_client(initialized_app) -> AsyncClient:
         # Create token inside the app context
         from app.auth.jwt import create_token_pair, get_user_by_id
 
-        user = get_user_by_id("service")
-        tokens = create_token_pair(user)
+        async with get_session() as session:
+            user = await get_user_by_id("service", session)
+        tokens = await create_token_pair(user)
         ac.headers["Authorization"] = f"Bearer {tokens.access_token}"
         yield ac
 
@@ -41,8 +43,9 @@ async def admin_client(initialized_app) -> AsyncClient:
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         from app.auth.jwt import create_token_pair, get_user_by_id
 
-        user = get_user_by_id("admin")
-        tokens = create_token_pair(user)
+        async with get_session() as session:
+            user = await get_user_by_id("admin", session)
+        tokens = await create_token_pair(user)
         ac.headers["Authorization"] = f"Bearer {tokens.access_token}"
         yield ac
 
@@ -119,7 +122,7 @@ class TestAuthEndpoints:
         response = await auth_client.get("/api/v1/auth/me")
         assert response.status_code == 200
         data = response.json()
-        assert data["username"] == "service-account"
+        assert data["username"] == "service"
         assert data["role"] == "service"
 
 

@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-import json
-import time
 import uuid
 from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import get_current_user
 from app.auth.jwt import User
@@ -19,10 +16,16 @@ from app.core.metrics import (
     CLASSIFICATION_V2_REQUESTS,
 )
 from app.core.rate_limiter import get_limiter
-from app.db import get_session
-from app.db.models import AuditAction, AuditLog, Classification
+from app.routes.classification_base import (
+    ClassificationContext,
+    classify_single,
+    get_request_id,
+)
+from app.routes.classification_base import (
+    classify_batch as classify_batch_base,
+)
 from app.schemas.ticket import (
-    BatchTicketRequest,
+    BatchTicketRequestV2,
     ErrorDetail,
     ErrorResponse,
     TicketRequest,
@@ -34,48 +37,6 @@ from app.services.routing import RoutingService
 logger = get_logger(__name__)
 
 router = APIRouter()
-
-
-async def get_request_id(request: Request) -> str:
-    return request.headers.get("X-Request-ID", str(uuid.uuid4()))
-
-
-async def _audit_log(
-    session: AsyncSession,
-    action: AuditAction,
-    entity_type: str,
-    entity_id: str,
-    user_id: str | None,
-    request_id: str | None,
-    request: Request | None = None,
-    old_values: dict | None = None,
-    new_values: dict | None = None,
-    extra_data: dict | None = None,
-    classification_id: str | None = None,
-    success: bool = True,
-    error_message: str | None = None,
-) -> None:
-    """Create an audit log entry."""
-    try:
-        audit = AuditLog(
-            action=action,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            classification_id=classification_id,
-            user_id=user_id,
-            request_id=request_id,
-            ip_address=request.client.host if request and request.client else None,
-            user_agent=request.headers.get("user-agent") if request else None,
-            old_values=json.dumps(old_values) if old_values else None,
-            new_values=json.dumps(new_values) if new_values else None,
-            extra_data=json.dumps(extra_data) if extra_data else None,
-            success=success,
-            error_message=error_message,
-        )
-        session.add(audit)
-        await session.flush()
-    except Exception as e:
-        logger.exception("audit_log_failed", error=str(e))
 
 
 class TicketRequestV2(TicketRequest):
@@ -147,132 +108,62 @@ async def classify_ticket(
     request_id: str = Depends(get_request_id),
     current_user: User = Depends(get_current_user),
 ) -> TicketResponseV2:
-    start_time = time.perf_counter()
     ticket_id = str(uuid.uuid4())
 
+    # Merge v2-specific fields into metadata
+    metadata = {
+        **(ticket.metadata or {}),
+        "language": ticket.language,
+        "source": ticket.source,
+        "urgency": ticket.urgency,
+    }
+
+    ctx = ClassificationContext(
+        ticket_id=ticket_id,
+        subject=ticket.subject,
+        body=ticket.body,
+        customer_id=ticket.customer_id,
+        customer_email=ticket.customer_email,
+        metadata=metadata,
+        request_id=request_id,
+        current_user=current_user,
+        inference=inference,
+        routing=routing,
+        request=request,
+    )
+
     try:
-        logger.info(
-            "classification_request_received",
-            request_id=request_id,
-            subject=ticket.subject[:100],
-            has_customer_id=ticket.customer_id is not None,
-            version="v2",
+        result = await classify_single(
+            ctx,
+            request_metrics=(
+                CLASSIFICATION_V2_REQUESTS,
+                CLASSIFICATION_V2_LATENCY,
+                CLASSIFICATION_V2_CONFIDENCE,
+            ),
         )
 
-        classification = await inference.classify(
-            subject=ticket.subject,
-            body=ticket.body,
-        )
-
-        routing_result = await routing.route(
-            classification=classification,
-            customer_id=ticket.customer_id,
-            metadata={
-                **(ticket.metadata or {}),
-                "language": ticket.language,
-                "source": ticket.source,
-                "urgency": ticket.urgency,
-            },
-        )
-
-        classification.suggested_team = routing_result.team
-        classification.priority = routing_result.priority
-        classification.tags = routing_result.tags
-
-        processing_time = (time.perf_counter() - start_time) * 1000
-
-        CLASSIFICATION_V2_REQUESTS.labels(endpoint="classify", status="success").inc()
-        CLASSIFICATION_V2_LATENCY.labels(endpoint="classify").observe(processing_time / 1000)
-        CLASSIFICATION_V2_CONFIDENCE.labels(category=classification.category.value).observe(
-            classification.confidence
-        )
-
-        # Build detailed classification
+        # Build v2 response with routing details
         detail = ClassificationDetail(
-            category=classification.category.value,
-            confidence=classification.confidence,
-            subcategory=classification.subcategory,
-            priority=classification.priority.value,
-            suggested_team=classification.suggested_team,
-            tags=classification.tags,
+            category=result.classification.category.value,
+            confidence=result.classification.confidence,
+            subcategory=result.classification.subcategory,
+            priority=result.classification.priority.value,
+            suggested_team=result.classification.suggested_team,
+            tags=result.classification.tags,
             all_scores={},  # Would be populated from model logits if available
-        )
-
-        # Audit log
-        async with get_session() as session:
-            from app.db.models import User as DBUser
-
-            user_exists = await session.get(DBUser, current_user.id) if current_user else None
-            valid_user_id = current_user.id if user_exists else None
-
-            db_classification = Classification(
-                id=ticket_id,
-                subject=ticket.subject,
-                body=ticket.body,
-                customer_id=ticket.customer_id,
-                customer_email=ticket.customer_email,
-                category=classification.category,
-                confidence=classification.confidence,
-                subcategory=classification.subcategory,
-                priority=classification.priority,
-                suggested_team=classification.suggested_team,
-                tags=json.dumps(classification.tags) if classification.tags else None,
-                model_version=inference.model_version,
-                processing_time_ms=processing_time,
-                request_id=request_id,
-                user_id=valid_user_id,
-            )
-            session.add(db_classification)
-            await session.flush()
-
-            await _audit_log(
-                session=session,
-                action=AuditAction.CLASSIFICATION_CREATED,
-                entity_type="classification",
-                entity_id=ticket_id,
-                classification_id=ticket_id,
-                user_id=valid_user_id,
-                request_id=request_id,
-                request=request,
-                new_values={
-                    "subject": ticket.subject,
-                    "category": classification.category.value,
-                    "confidence": classification.confidence,
-                    "priority": classification.priority.value,
-                    "team": classification.suggested_team,
-                },
-                extra_data={
-                    "customer_id": ticket.customer_id,
-                    "processing_time_ms": processing_time,
-                    "model_version": inference.model_version,
-                    "language": ticket.language,
-                    "source": ticket.source,
-                },
-                success=True,
-            )
-            await session.commit()
-
-        logger.info(
-            "classification_completed",
-            request_id=request_id,
-            category=classification.category.value,
-            confidence=classification.confidence,
-            team=classification.suggested_team,
-            processing_time_ms=processing_time,
-            version="v2",
         )
 
         return TicketResponseV2(
             ticket_id=ticket_id,
             classification=detail,
-            processing_time_ms=processing_time,
+            processing_time_ms=result.processing_time_ms,
             model_version=inference.model_version,
             routing={
-                "team": routing_result.team,
-                "priority": routing_result.priority.value,
-                "sla_hours": routing_result.sla_hours,
-                "escalation_level": routing_result.escalation_level,
-                "tags": routing_result.tags,
+                "team": result.routing_result.team,
+                "priority": result.routing_result.priority.value,
+                "sla_hours": result.routing_result.sla_hours,
+                "escalation_level": result.routing_result.escalation_level,
+                "tags": result.routing_result.tags,
             },
             request_id=request_id,
         )
@@ -318,135 +209,71 @@ async def classify_ticket(
 @get_limiter().limit("5000/minute")
 async def classify_batch(
     request: Request,
-    batch: BatchTicketRequest,
+    batch: BatchTicketRequestV2,
     inference: InferenceService = Depends(get_inference_service),
     routing: RoutingService = Depends(get_routing_service),
     request_id: str = Depends(get_request_id),
     current_user: User = Depends(get_current_user),
 ) -> BatchTicketResponseV2:
-    start_time = time.perf_counter()
+    # Merge v2-specific fields into metadata for each ticket
+    batch_items = [
+        (
+            t.subject,
+            t.body,
+            t.customer_id,
+            t.customer_email,
+            {
+                **(t.metadata or {}),
+                "language": t.language,
+                "source": t.source,
+                "urgency": t.urgency,
+            },
+        )
+        for t in batch.tickets
+    ]
 
     try:
-        logger.info(
-            "batch_classification_request_received",
+        results = await classify_batch_base(
+            request=request,
+            batch_items=batch_items,
+            inference=inference,
+            routing=routing,
             request_id=request_id,
-            batch_size=len(batch.tickets),
-            version="v2",
+            current_user=current_user,
+            request_metrics=(CLASSIFICATION_V2_REQUESTS, CLASSIFICATION_V2_LATENCY),
         )
 
-        items = [(t.subject, t.body) for t in batch.tickets]
-        classifications = await inference.classify_batch(items)
-
-        results = []
-        async with get_session() as session:
-            from app.db.models import User as DBUser
-
-            user_exists = await session.get(DBUser, current_user.id) if current_user else None
-            valid_user_id = current_user.id if user_exists else None
-
-            for ticket, classification in zip(batch.tickets, classifications, strict=True):
-                routing_result = await routing.route(
-                    classification=classification,
-                    customer_id=ticket.customer_id,
-                    metadata=ticket.metadata,
-                )
-
-                classification.suggested_team = routing_result.team
-                classification.priority = routing_result.priority
-                classification.tags = routing_result.tags
-
-                ticket_id = str(uuid.uuid4())
-
-                detail = ClassificationDetail(
-                    category=classification.category.value,
-                    confidence=classification.confidence,
-                    subcategory=classification.subcategory,
-                    priority=classification.priority.value,
-                    suggested_team=classification.suggested_team,
-                    tags=classification.tags,
-                    all_scores={},
-                )
-
-                results.append(
-                    TicketResponseV2(
-                        ticket_id=ticket_id,
-                        classification=detail,
-                        processing_time_ms=0.0,
-                        model_version=inference.model_version,
-                        routing={
-                            "team": routing_result.team,
-                            "priority": routing_result.priority.value,
-                            "sla_hours": routing_result.sla_hours,
-                            "escalation_level": routing_result.escalation_level,
-                            "tags": routing_result.tags,
-                        },
-                        request_id=request_id,
-                    )
-                )
-
-                # Store in DB
-                db_classification = Classification(
-                    id=ticket_id,
-                    subject=ticket.subject,
-                    body=ticket.body,
-                    customer_id=ticket.customer_id,
-                    customer_email=ticket.customer_email,
-                    category=classification.category,
-                    confidence=classification.confidence,
-                    subcategory=classification.subcategory,
-                    priority=classification.priority,
-                    suggested_team=classification.suggested_team,
-                    tags=json.dumps(classification.tags) if classification.tags else None,
+        response_results = []
+        for r in results:
+            detail = ClassificationDetail(
+                category=r.classification.category.value,
+                confidence=r.classification.confidence,
+                subcategory=r.classification.subcategory,
+                priority=r.classification.priority.value,
+                suggested_team=r.classification.suggested_team,
+                tags=r.classification.tags,
+                all_scores={},
+            )
+            response_results.append(
+                TicketResponseV2(
+                    ticket_id=str(uuid.uuid4()),
+                    classification=detail,
+                    processing_time_ms=r.processing_time_ms,
                     model_version=inference.model_version,
-                    processing_time_ms=0.0,
-                    request_id=request_id,
-                    user_id=valid_user_id,
-                )
-                session.add(db_classification)
-                await session.flush()
-
-                # Audit log
-                await _audit_log(
-                    session=session,
-                    action=AuditAction.CLASSIFICATION_CREATED,
-                    entity_type="classification",
-                    entity_id=ticket_id,
-                    classification_id=ticket_id,
-                    user_id=valid_user_id,
-                    request_id=request_id,
-                    request=request,
-                    new_values={
-                        "subject": ticket.subject,
-                        "category": classification.category.value,
-                        "confidence": classification.confidence,
-                        "priority": classification.priority.value,
-                        "team": classification.suggested_team,
+                    routing={
+                        "team": r.routing_result.team,
+                        "priority": r.routing_result.priority.value,
+                        "sla_hours": r.routing_result.sla_hours,
+                        "escalation_level": r.routing_result.escalation_level,
+                        "tags": r.routing_result.tags,
                     },
-                    extra_data={
-                        "customer_id": ticket.customer_id,
-                        "model_version": inference.model_version,
-                    },
-                    success=True,
+                    request_id=request_id,
                 )
-
-            await session.commit()
-
-        total_time = (time.perf_counter() - start_time) * 1000
-
-        CLASSIFICATION_V2_REQUESTS.labels(endpoint="classify_batch", status="success").inc()
-        CLASSIFICATION_V2_LATENCY.labels(endpoint="classify_batch").observe(total_time / 1000)
-
-        logger.info(
-            "batch_classification_completed",
-            request_id=request_id,
-            batch_size=len(batch.tickets),
-            total_processing_time_ms=total_time,
-            version="v2",
-        )
+            )
 
         return BatchTicketResponseV2(
-            results=results,
-            total_processing_time_ms=total_time,
+            results=response_results,
+            total_processing_time_ms=sum(r.processing_time_ms for r in results),
             model_version=inference.model_version,
         )
 

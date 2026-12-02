@@ -2,11 +2,24 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
+rule_files:
+  - "alerts.yml"
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: []
+
 scrape_configs:
-  - job_name: "ticket-classifier"
+  - job_name: "ticket-classifier-v1"
     static_configs:
       - targets: ["api:8000"]
     metrics_path: "/api/v1/metrics"
+
+  - job_name: "ticket-classifier-v2"
+    static_configs:
+      - targets: ["api:8000"]
+    metrics_path: "/api/v2/metrics"
 
   - job_name: "prometheus"
     static_configs:
@@ -15,3 +28,7 @@ scrape_configs:
   - job_name: "redis"
     static_configs:
       - targets: ["redis:6379"]
+
+  - job_name: "tempo"
+    static_configs:
+      - targets: ["tempo:3200"]
